@@ -29,6 +29,8 @@ from mcp.server.mcpserver.exceptions import ToolError
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 import moss_client  # noqa: E402
+import moss_svg  # noqa: E402
+import moss_svg_video  # noqa: E402
 from moss_client import BackendUnavailable, MossError  # noqa: E402
 
 OUT_DIR = Path(os.path.expanduser(os.environ.get("MOSS_OUTPUT_DIR", str(ROOT / "outputs"))))
@@ -66,6 +68,43 @@ Quality = Literal["draft", "standard", "best", "high"]
 
 _server_proc = None
 _start_lock = threading.Lock()
+
+
+class _BackendGate:
+    """Image jobs share the backend; an SVG run needs it to itself (it stops sd-server to swap weights)."""
+
+    def __init__(self):
+        self.image_jobs = 0
+        self.svg_busy = False
+        self.cond = None
+
+    def _c(self):
+        if self.cond is None:
+            self.cond = asyncio.Condition()
+        return self.cond
+
+    async def image(self):
+        async with self._c():
+            await self.cond.wait_for(lambda: not self.svg_busy)
+            self.image_jobs += 1
+
+    async def image_done(self):
+        async with self._c():
+            self.image_jobs -= 1
+            self.cond.notify_all()
+
+    async def svg(self):
+        async with self._c():
+            await self.cond.wait_for(lambda: not self.svg_busy and self.image_jobs == 0)
+            self.svg_busy = True
+
+    async def svg_done(self):
+        async with self._c():
+            self.svg_busy = False
+            self.cond.notify_all()
+
+
+_gate = _BackendGate()
 
 
 def _stop_own_server():
@@ -147,6 +186,14 @@ async def _run(fn, *args, ctx: Context | None = None, **kw):
     - if the shared backend went away mid-job (e.g. the app that started it quit), restarts it
       and retries once.
     """
+    await _gate.image()
+    try:
+        return await _run_image(fn, *args, ctx=ctx, **kw)
+    finally:
+        await _gate.image_done()
+
+
+async def _run_image(fn, *args, ctx: Context | None = None, **kw):
     for attempt in (1, 2):
         await asyncio.to_thread(_ensure_server)
         state = {"step": 0, "total": None, "msg": "starting"}
@@ -199,7 +246,9 @@ mcp = MCPServer(
         "maximum quality and can wait. Use generate_image for prompts, generate_layout_image "
         "to place text/objects in bounding boxes, generate_cutout_object for single isolated objects on "
         "a plain background with clean transparent RGBA extraction, edit_image to inpaint a region (mask or "
-        "boxes), transform_image for img2img. Put any text that must appear in the image in quotes inside the prompt."
+        "boxes), transform_image for img2img, image_to_svg to redraw any image (a generated one or the user's) as an "
+        "editable SVG vector file, animate_svg to turn that SVG into a looping MP4 + animated SVG (video). "
+        "Put any text that must appear in the image in quotes inside the prompt."
     ),
 )
 
@@ -385,6 +434,116 @@ async def transform_image(image_path: str, prompt: str, strength: float = 0.6,
     finally:
         Path(init).unlink(missing_ok=True)
     return _result(path, secs)
+
+
+@_tool
+async def image_to_svg(image_path: str, temperature: float = moss_svg.DEFAULT_TEMPERATURE, max_tokens: int = moss_svg.MAX_TOKENS,
+                       quant: Literal["auto", "q5", "q8"] = "auto", seed: int = -1, ctx: Context = None):
+    """Redraw a raster image (PNG/JPEG/WebP) as a structured, editable SVG vector file (Unlimited-SVG model).
+
+    Works on any image: a MOSS output (generate first, then pass its path), a transparent cutout
+    (*_rgba.png, flattened on white), a logo, icon, diagram, chart or illustration. The SVG keeps the
+    source's aspect ratio. On a base M4, icons take ~15 s, logos ~25-35 s,
+    a character ~50 s, a busy scene 1.5-2.5 min.
+    temperature: 0.3 (default) for illustrations, logos and scenes; 0 (greedy) can get stuck repeating itself
+    on busy images; 0.5-0.8 for photos. Each run differs, so if a detail is missing, run it again (or pass
+    seed to repeat a run exactly).
+    A model stuck in a repetition loop is stopped at once, and an SVG cut off by a loop or by max_tokens
+    is returned PARTIAL (every layer finished before the cut) rather than failing.
+    max_tokens caps the SVG length (raise it if the result is reported as cut off).
+    quant: "auto"/"q5" (2.2 GB) or "q8" (3.1 GB, if installed: more faithful on logos and simple art,
+    not on busy scenes, ~10-20% slower).
+    seed: repeat a sampled (temperature > 0) result exactly; -1 = random.
+    To save memory the image backend is unloaded while this runs and reloads on the next image
+    request (~15-25 s once).
+    """
+    reason = moss_svg.available()
+    if reason:
+        raise MossError(reason)
+    src = Path(os.path.expanduser(image_path))
+    _open_image(src)
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    out = OUT_DIR / f"{src.stem}_{uuid.uuid4().hex[:6]}.svg"
+    state = {"n": 0, "msg": "waiting for image jobs to finish"}
+    cancel = threading.Event()
+
+    def on_progress(n, total, msg):
+        state.update(n=n, msg=msg)
+
+    await _gate.svg()
+    try:
+        task = asyncio.ensure_future(asyncio.to_thread(
+            moss_svg.vectorize, str(src), str(out), temperature, max_tokens,
+            on_progress=on_progress, cancel_event=cancel,
+            quant=None if quant == "auto" else quant, seed=seed if seed >= 0 else None))
+        t0 = time.time()
+        try:
+            while True:
+                done, _ = await asyncio.wait({task}, timeout=3)
+                if done:
+                    path, secs, stats = task.result()
+                    break
+                if ctx is not None:
+                    try:
+                        await ctx.report_progress(state["n"], None, f"{state['msg']} ({int(time.time() - t0)} s)")
+                    except Exception:
+                        pass
+        except asyncio.CancelledError:
+            cancel.set()
+            raise
+    finally:
+        await _gate.svg_done()
+    speed = (f" (image read {stats['image_encode_s']}s, SVG written {stats.get('write_s', '?')}s)"
+             if "image_encode_s" in stats else "")
+    partial = (" PARTIAL: the output limit cut the drawing off; it keeps every layer finished before the cut "
+               "(the model draws back to front, so foreground details may be missing). Run it again (each run "
+               "differs), raise max_tokens, or use a simpler image." if stats.get("partial") else "")
+    text = (f"Saved SVG {path} ({stats['svg_bytes'] // 1024} KB) in {secs:.1f}s{speed}.{partial} "
+            f"Open it in a browser or vector editor; the image backend reloads on the next image request.")
+    preview = await asyncio.to_thread(moss_svg.render_preview, path)
+    if not preview:
+        return text
+    try:
+        return _result(preview, secs, "")[:1] + [text]
+    finally:
+        Path(preview).unlink(missing_ok=True)
+
+
+@_tool
+async def animate_svg(svg_path: str, duration: float = 6.0, strength: float = 1.0, camera_zoom: float = 0.06,
+                      fps: int = 24, size: int = 1920, gif: bool = True, gif_size: int = 800,
+                      ctx: Context = None):
+    """Turn an SVG from image_to_svg into a seamlessly looping video: an MP4, an animated SVG and a GIF.
+
+    Its named parts are animated by name: tail sway, head tilt, ear twitch, breathing body, floating
+    moon/sun, rustling trees and grass, rising smoke/steam, drifting clouds, rolling sea, spinning windmill
+    blades, bobbing boats, flying birds, glowing lights/windows, twinkling stars; backgrounds, text,
+    legs and unknown parts stay still. A slow camera push-in and back is added (camera_zoom 0 = still).
+    strength: 0.5 subtle, 1 default, 2 lively. size: MP4 longest side (1920 default; the SVG renders
+    sharp at any size). gif: also write a looping GIF (gif_size px, 20 fps, 256 colours; a busy scene is
+    ~3-5 MB at 800 px, use gif_size 480-640 for smaller files; the MP4 is sharper and smaller). Takes a few seconds and no model (no extra memory),
+    so it is cheap to re-run with other settings. For a video from a prompt: generate_image (flat
+    illustration styles vectorize best) -> image_to_svg -> animate_svg.
+    """
+    src = Path(os.path.expanduser(svg_path))
+    out = OUT_DIR / f"{src.stem}_video_{uuid.uuid4().hex[:6]}.mp4"
+    mp4, svg, gif_path, secs, roles = await asyncio.to_thread(
+        moss_svg_video.animate, str(src), str(out), duration, fps, size, strength, camera_zoom, gif, gif_size)
+    moving = [f"{p} ({r})" for p, r in roles.items() if r != "static"]
+    still = [p for p, r in roles.items() if r == "static"]
+    gif_text = f", GIF {gif_path} ({Path(gif_path).stat().st_size // 1024} KB)" if gif_path else ""
+    text = (f"Saved video {mp4}{gif_text} and looping animated SVG {svg} in {secs:.1f}s. "
+            f"Animated: {', '.join(moving) or 'nothing (camera only)'}. Still: {', '.join(still) or 'none'}.")
+    frame = TMP_DIR / f"frame_{uuid.uuid4().hex[:6]}.png"
+    TMP_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        r = await asyncio.to_thread(subprocess.run, ["ffmpeg", "-loglevel", "error", "-y", "-ss", f"{duration / 4:.2f}",
+                                                     "-i", mp4, "-frames:v", "1", str(frame)], capture_output=True)
+        if r.returncode == 0 and frame.exists():
+            return _result(str(frame), secs, "")[:1] + [text]
+        return text
+    finally:
+        frame.unlink(missing_ok=True)
 
 
 @_tool

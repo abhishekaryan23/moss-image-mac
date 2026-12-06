@@ -4,13 +4,26 @@
 # turbo LoRAs to fp16 and creates the Python environment for the MCP server.
 #
 # Safe to re-run: finished downloads are verified and skipped, partial ones resume.
-# usage: ./setup.sh [--build-from-source]
+# usage: ./setup.sh [--build-from-source] [--svg] [--svg-q8]
+#   --build-from-source  build sd.cpp locally instead of the prebuilt release
+#   --svg                add image-to-SVG (Unlimited-SVG Q5_K_M, 3.1 GB) and build the patched
+#                        llama.cpp it runs on (bin/llama-mtmd-cli); needs cmake and Xcode CLT
+#   --svg-q8             also add the Q8_0 model (3.1 GB more; opt-in with quant=q8, better on logos)
 set -euo pipefail
 cd "$(dirname "$0")"
 ROOT="$(pwd)"
 
 BUILD_FROM_SOURCE=0
-[[ "${1:-}" == "--build-from-source" ]] && BUILD_FROM_SOURCE=1
+SVG=0
+SVG_Q8=0
+for arg in "$@"; do
+  case "$arg" in
+    --build-from-source) BUILD_FROM_SOURCE=1 ;;
+    --svg) SVG=1 ;;
+    --svg-q8) SVG=1; SVG_Q8=1 ;;
+    *) printf 'usage: ./setup.sh [--build-from-source] [--svg] [--svg-q8]\n' >&2; exit 2 ;;
+  esac
+done
 
 say()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33mwarning:\033[0m %s\n' "$*"; }
@@ -30,6 +43,15 @@ MODELS=(
   "models/vae/flux2_ae_small.safetensors|$HF/Comfy-Org/MOSS-Image/resolve/3284a1dbb351e3396d70f39f2a71cbf6ed2ef1bb/vae/flux2-vae_small.safetensors|d8d52ba036475f5fb07c8b435e176d3d97ebfa82f0d1a1c317f9cc1e25bd013b"
   "models/tokenizers/tokenizer_qwen3.5.json|$HF/OpenMOSS-Team/MOSS-Image-SFT/resolve/2c7954437269461767f533b006823e8f85973a60/tokenizer/tokenizer.json|06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523"
 )
+# Unlimited-SVG (baidu/Unlimited-SVG, MIT) as GGUF by Xylolabs (MIT), run by llama.cpp + patches/llama.cpp-unlimited-svg.patch
+LLAMA_COMMIT="ce94c097bc2e6d8023728ce9f85de8247264d8b7"
+SVG_REV="06a5fd99294b3c32131fb7afbe3a2d50dc47e7bf"
+SVG_Q8_MODEL="models/svg/Unlimited-SVG-Q8_0.gguf|$HF/Xylolabs/Unlimited-SVG-GGUF/resolve/$SVG_REV/Unlimited-SVG-Q8_0.gguf|a47f8708d3c2c3a1f66a028143d87d03d3a0a518e0c79516fe7ed31e66553843"
+SVG_MODELS=(
+  "models/svg/Unlimited-SVG-Q5_K_M.gguf|$HF/Xylolabs/Unlimited-SVG-GGUF/resolve/$SVG_REV/Unlimited-SVG-Q5_K_M.gguf|9f0fac8babd1f08ef6fec50e78f5d7d3d1dbc40f2f38f2de2a354eab5d20cfd9"
+  "models/svg/mmproj-Unlimited-SVG-BF16.gguf|$HF/Xylolabs/Unlimited-SVG-GGUF/resolve/$SVG_REV/mmproj-Unlimited-SVG-BF16.gguf|b2dbddb377e0da59512e471fa47851b0da8a4e684be088a2079146b2527831d8"
+)
+
 # fp32 source LoRA | url | sha256 | fp16 output
 LORA_REV="2ded95c37a029360245926fe72e475e30039bbfb"
 LORAS=(
@@ -102,6 +124,38 @@ for entry in "${MODELS[@]}"; do
   IFS='|' read -r dest url sha <<<"$entry"
   fetch "$dest" "$url" "$sha"
 done
+
+if (( SVG )) || [[ -x bin/llama-mtmd-cli ]]; then
+  say "Image-to-SVG: Unlimited-SVG Q5_K_M (3.1 GB) + patched llama.cpp"
+  if [[ -x bin/llama-mtmd-cli ]]; then
+    echo "   ok  bin/llama-mtmd-cli"
+  else
+    command -v cmake >/dev/null || die "cmake required to build llama.cpp (brew install cmake)."
+    xcode-select -p >/dev/null 2>&1 || die "Xcode Command Line Tools required (xcode-select --install)."
+    LSRC="$ROOT/.build/llama.cpp"
+    if [[ ! -d "$LSRC/.git" ]]; then
+      git init -q "$LSRC"
+      git -C "$LSRC" remote add origin https://github.com/ggml-org/llama.cpp
+    fi
+    git -C "$LSRC" fetch -q --depth 1 origin "$LLAMA_COMMIT"
+    if ! git -C "$LSRC" apply --reverse --check "$ROOT/patches/llama.cpp-unlimited-svg.patch" 2>/dev/null; then
+      git -C "$LSRC" checkout -q -f FETCH_HEAD
+      git -C "$LSRC" apply "$ROOT/patches/llama.cpp-unlimited-svg.patch"
+    fi
+    cmake -S "$LSRC" -B "$LSRC/build" -DGGML_METAL=ON -DBUILD_SHARED_LIBS=OFF -DLLAMA_CURL=OFF \
+      -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DCMAKE_BUILD_TYPE=Release
+    cmake --build "$LSRC/build" -j "$(sysctl -n hw.ncpu)" --target llama-mtmd-cli
+    mkdir -p bin && cp "$LSRC/build/bin/llama-mtmd-cli" bin/
+  fi
+  for entry in "${SVG_MODELS[@]}"; do
+    IFS='|' read -r dest url sha <<<"$entry"
+    fetch "$dest" "$url" "$sha"
+  done
+  if (( SVG_Q8 )) || [[ -f models/svg/Unlimited-SVG-Q8_0.gguf ]]; then
+    IFS='|' read -r dest url sha <<<"$SVG_Q8_MODEL"
+    fetch "$dest" "$url" "$sha"
+  fi
+fi
 
 # ---------------------------------------------------------------------------- python env
 say "Python environment (.venv)"
