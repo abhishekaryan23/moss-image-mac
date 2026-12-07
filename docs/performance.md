@@ -46,6 +46,24 @@ before decoding. The current ~28-30 s is within ~1.3× of that realistic floor.
 Bottom line: getting under ~10 s per image without losing quality isn't possible on a base M4. M5-generation chips
 (with matrix units in the GPU) are reported to be 3.5-4× faster on this kind of workload.
 
+## Image to SVG: Q5 vs Q8
+
+Four MOSS images were redrawn by both quantizations of Unlimited-SVG. Each SVG was rendered at the source size and
+compared with the source PNG (PSNR, higher is closer; an SVG simplifies, so 15-25 dB is typical). "Stuck" means the
+model repeated itself until it was stopped and only a partial drawing was kept.
+
+| Image | Q5, temp 0 | Q8, temp 0 | Q5, temp 0.3 | Q8, temp 0.3 |
+|---|---:|---:|---:|---:|
+| Logo (768²) | 22.7 dB | **25.6 dB** | 23.4 dB | — |
+| Fox (768²) | 21.2 dB | stuck | 23.5 dB | **24.5 dB** |
+| Countryside (1024×576) | 19.8 dB | 17.8 dB | **20.3 dB** | 19.8 dB |
+| Night coast (1024×576) | stuck | stuck | **15.8 dB**, beam and glow drawn | 15.7 dB, no beam |
+
+Temperature 0.3 used seed 7 for both models. Times at temperature 0.3: Q8 takes 63 / 98 / 153 s against Q5's
+51 / 82 / 144 s. Resident peak: Q5 5.5 GB, Q8 6.3 GB (both include the memory-mapped weights).
+Conclusions: temperature 0.3 matters more than the quantization (no stuck runs, more detail), so it is the default;
+Q8 helps on logos and simple art only, so it stays opt-in.
+
 ## `high` mode
 
 `high` runs 50 steps with CFG 3, so two passes per step: ~12.3 s per step at 768×432 (about **10.4 min per

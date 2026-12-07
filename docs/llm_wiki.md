@@ -5,7 +5,8 @@
 - **Repository Root**: the directory containing this `docs/` folder
 - **Core Modules**:
   - [`moss_client.py`](../moss_client.py): Python HTTP client, layout prompt builder (`layout_prompt`), single-object isolation prompt generator (`cutout_prompt`), border-flood-fill RGBA alpha-matting engine (`extract_cutout_rgba`), end-to-end cutout generator (`generate_cutout`), and CLI entrypoint.
-  - [`moss_mcp.py`](../moss_mcp.py): MCP (SDK 2.x `MCPServer`) stdio server exposing 6 tools: `generate_image`, `generate_layout_image`, `generate_cutout_object`, `edit_image`, `transform_image`, and `image_server_status`.
+  - [`moss_mcp.py`](../moss_mcp.py): MCP (SDK 2.x `MCPServer`) stdio server exposing 8 tools: `generate_image`, `generate_layout_image`, `generate_cutout_object`, `edit_image`, `transform_image`, `image_to_svg`, `animate_svg`, and `image_server_status`.
+  - [`moss_svg.py`](../moss_svg.py): image to SVG (Unlimited-SVG in a one-shot `llama-mtmd-cli`; stops sd-server first so the two models are never resident together). [`moss_svg_video.py`](../moss_svg_video.py): SVG to looping MP4 / GIF / animated SVG, no model.
   - [`tests/test_cutout.py`](../tests/test_cutout.py): Unit test suite covering color resolution, layout-box cutout prompt generation, interior-highlight preservation during border flood-fill RGBA extraction, and MCP tool invocation.
 
 ## Critical Architectural Rules & Invariants

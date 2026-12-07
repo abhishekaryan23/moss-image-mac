@@ -13,7 +13,15 @@ commercial use; the licenses listed are as declared by the upstream repos on 202
 | FLUX.2 small VAE decoder | [Comfy-Org/MOSS-Image](https://huggingface.co/Comfy-Org/MOSS-Image) | `3284a1d` | Apache-2.0 |
 | Tokenizer (`tokenizer.json`) | [OpenMOSS-Team/MOSS-Image-SFT](https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT) | `2c79544` | Apache-2.0 |
 | 4-step and 3-step turbo LoRAs (converted to fp16 locally) | [akhaliq/MOSS-Image-SFT-4-steps](https://huggingface.co/akhaliq/MOSS-Image-SFT-4-steps) | `2ded95c` | Apache-2.0 |
+| llama.cpp runtime for image-to-SVG (`bin/llama-mtmd-cli`, optional, `./setup.sh --svg`) | [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) | `ce94c09` | MIT |
+| Unlimited-SVG Q5_K_M GGUF + BF16 vision projector (optional, `./setup.sh --svg`) | [Xylolabs/Unlimited-SVG-GGUF](https://huggingface.co/Xylolabs/Unlimited-SVG-GGUF), converted from [baidu/Unlimited-SVG](https://huggingface.co/baidu/Unlimited-SVG) | `06a5fd9` | MIT |
 
-Python dependencies (installed into `.venv` from PyPI): `mcp`, `pillow`, `numpy`, `safetensors`.
+`patches/llama.cpp-unlimited-svg.patch` is copied unchanged from
+[Xylolabs/Unlimited-SVG-GGUF](https://huggingface.co/Xylolabs/Unlimited-SVG-GGUF) (MIT): it teaches llama.cpp the
+Unlimited-SVG projector (one 2048 × 2048 view, no tiles). `setup.sh --svg` applies it to the pinned llama.cpp source.
+
+Python dependencies (installed into `.venv` from PyPI): `mcp`, `pillow`, `numpy`, `safetensors`, `resvg-py`
+(renders SVG video frames; wraps [resvg](https://github.com/linebender/resvg), Apache-2.0 / MIT). MP4 encoding
+uses the system `ffmpeg` if installed.
 
 MOSS-Image citation: *MOSS-Image Technical Report*, arXiv:2610.23374.

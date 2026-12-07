@@ -1,6 +1,7 @@
 # Downloaded by setup.sh (multi-GB, not redistributed here)
 bin/
 /models
+/models_local/
 .build/
 
 # Runtime
